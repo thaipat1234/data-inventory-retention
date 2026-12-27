@@ -1,47 +1,56 @@
 # Data Inventory & Retention Pipeline
 
-A Databricks batch pipeline that turns an Excel inventory into queryable Delta tables and a dashboard. It shows what each business unit inventories, which systems hold those records, and which retention policies need review.
+I built a daily Databricks pipeline that turns an Excel inventory into a dashboard showing what data each division holds, which systems store it, and which retention policies need review.
 
-**Stack** · Databricks, Unity Catalog Volumes, PySpark, Delta Lake, Lakeflow Jobs, AI/BI Dashboards
+**[Run the SQL demo](05_portfolio_demo.sql)** to recreate the three Gold tables behind the dashboard using synthetic data. The source workbook and PySpark notebooks are kept private.
 
-## Dashboard demo
+## Reading the dashboard
 
-![Dashboard showing inventory by division, inventory by system, and retention by medium and policy using synthetic data](assets/dashboard-demo.png)
+![Demo dashboard showing four items per division, inventory counts by system, and paper and electronic retention policies](assets/dashboard-demo.png)
 
-The demo contains 12 synthetic inventory items, 16 item–system pairs, and 24 item–medium pairs.
+The same **12 inventory items** produce three different totals. For example, `DEMO-001` belongs to one division, appears in both Demo Portal and Demo Drive, and has a separate retention policy for each storage medium.
 
-To recreate the demo tables, import [the SQL notebook](05_portfolio_demo.sql) into Databricks and run its cells in order. It uses the `workspace` catalog by default and writes to the `inventory_portfolio_demo` schema. If your workspace uses a different catalog, update the SQL references before running. The last cell checks the three totals shown above.
+| Dashboard view | What counts once | Demo total |
+| --- | --- | ---: |
+| Inventory by division | Each inventory item, grouped by division and confidentiality level | 12 |
+| Inventory by system | Each distinct pairing of an item and a system | 16 |
+| Retention by medium and policy | Each item assessed for paper and electronic storage separately | 24 |
 
-## Pipeline
+Five of the 24 retention assessments need review. Three concern electronic records and two concern paper records.
 
-```text
-Excel in a Unity Catalog Volume
-  → Bronze: source rows and file lineage
-  → Silver: inventory, item–system pairs, and retention policies
-  → Gold: division, system, and retention summaries
-  → AI/BI Dashboard
-```
+## Reproduce the demo in Databricks
 
-| Layer | Tables | What it does |
+1. Import [the SQL notebook](05_portfolio_demo.sql) and select compute that can run Databricks SQL.
+2. Choose a catalog where you can create a schema and tables. The notebook uses `workspace` by default. If needed, replace the `workspace.` prefix throughout the notebook.
+3. Run the cells in order. The notebook creates the `inventory_portfolio_demo` schema and creates or replaces four Delta tables in it, including the synthetic input table.
+4. Compare `total` with `expected` in the last cell. The division, system, and retention rows should return **12**, **16**, and **24**, respectively.
+
+To rebuild the charts in an AI/BI dashboard, add each Gold table as a dataset and use the following bar chart settings.
+
+| Gold table | Category | Measure | Stack by |
+| --- | --- | --- | --- |
+| `gold_inventory_by_division` | `division` | `SUM(inventory_count)` | `classification` |
+| `gold_inventory_by_system` | `system_name` | `SUM(inventory_count)` | — |
+| `gold_retention_summary` | `medium` | `SUM(retention_count)` | `policy_class` |
+
+## How the full pipeline works
+
+A daily Lakeflow Job runs three PySpark notebooks in sequence. Each task starts after the previous task succeeds and writes a new snapshot to Delta Lake.
+
+| Stage | Processing | Output |
 | --- | --- | --- |
-| Bronze | `bronze_inventory` | Captures the Excel values, sheet name, row number, and file hash for traceability. Checks that document names have been replaced with codes before writing. |
-| Silver | `silver_inventory`, `silver_inventory_system`, `silver_retention` | Cleans text, flags repeated business IDs, splits multi-system entries into distinct item–system pairs, and creates one retention row per item and storage medium. |
-| Gold | `gold_inventory_by_division`, `gold_inventory_by_system`, `gold_retention_summary` | Aggregates inventory by division and classification, by system, and by division, medium, and policy class. |
+| Bronze | Read the workbook from a Unity Catalog volume, check that document names have been replaced with codes, and capture the file hash, sheet name, and source row. | One row per inventory entry |
+| Silver | Clean text, flag repeated IDs, split system lists, and classify retention rules. | Three tables for items, system membership, and retention |
+| Gold | Aggregate the Silver tables and reconcile each summary against its source. | Three reporting tables for the dashboard |
 
-## Design decisions
+### Handling ambiguous records
 
-- **Traceable row identity.** The file hash and Excel row number identify each source record within a snapshot. Repeated business IDs are flagged for review so each source row remains available.
-- **Explicit counting grain.** An item can belong to several systems, so system totals count item–system pairs. The retention summary counts item–medium pairs.
-- **Conservative retention parsing.** Fixed durations are parsed into years and an optional start event. Missing or unrecognized current values are flagged for review, with previous values and reasons retained as context. Calculating a disposition date would require the date of the start event.
-- **Repeatable snapshots.** Delta tables are replaced on each batch run. A same-file rerun was checked against the previous Delta versions.
+**Repeated IDs.** Two rows can share a business ID. The pipeline flags both and uses the file hash plus the Excel row number to trace each record within a single-sheet snapshot.
 
-## Validation and operations
+**Incomplete policies.** A rule such as “five years after the project closes” supplies a duration and a start event. The actual closure date is still needed to calculate a deadline. When the current rule is missing or unclear, the pipeline flags it for review and preserves earlier values and notes as context.
 
-- Reconciled source and output row counts and checked for missing, unexpected, or duplicate item–medium pairs.
-- Reran the same input and compared key sets and multiplicities across all seven tables, then compared each aggregate group and its count across the three Gold tables.
-- Verified that the scheduled Lakeflow Job ran all three notebooks in dependency order. Tested failure email delivery with a separate test job.
-- Built three Gold-backed charts and tested a division filter across the division and retention charts. Published the dashboard with individual data permissions and verified that a signed-out session could not open it.
+### What I verified
 
-## Portfolio data
-
-The implementation was tested in a private workspace. A public demo should use synthetic Excel rows that preserve the same column structure and cover repeated IDs, multi-system entries, missing retention values, and durations tied to a start event. Use synthetic inputs and outputs for screenshots, charts, and examples.
+- **Coverage** — Every inventory item had exactly one paper assessment and one electronic assessment, including cases where no paper copy existed.
+- **Repeatability** — After rerunning the same workbook, I compared each key and its occurrence count across all seven Delta tables. Every key count and every Gold group total matched the previous version.
+- **Operations** — I confirmed that the scheduled job completed in order and tested failure emails with a separate job that deliberately failed.
